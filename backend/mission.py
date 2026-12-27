@@ -9,7 +9,7 @@ It keeps track of:
     returns to the original orbit;
   * collisions: if something passes closer than HIT_KM, both objects are destroyed
     and taken out of the simulation (never out of the real catalogue);
-  * an event log, and what the ESP32 board should show right now.
+  * an event log, and what the ESP8266 board should show right now.
 
 Manoeuvres are small changes around the satellite's normal path, worked out with
 Clohessy-Wiltshire (Hill) relative motion. Real orbital data is never changed.
@@ -42,10 +42,11 @@ ASCENT_S = 540.0                  # pad to orbit in 9 minutes
 DOWNRANGE_RAD = math.radians(20)  # the rocket travels ~2,200 km along the ground on the way up
 
 DODGE_LEAD_S = 480.0     # burn this long before the closest approach when there is time
-MIN_REACT_S = 15.0       # closer than this to the approach it is too late to dodge
+MIN_REACT_S = 5.0        # closer than this to the approach it is too late to dodge
 RETURN_DELAY_S = 120.0   # wait this long after the object has passed before heading back
 RETURN_FRACTION = 0.35   # the trip back takes this fraction of an orbit
-DV_MAX = 0.010           # largest single dodge burn, km/s (10 m/s)
+DV_MAX = 0.010           # normal largest single dodge burn, km/s (10 m/s)
+DV_EMERGENCY_MAX = 0.050 # emergency cap (50 m/s) when time-warp leaves a very short dodge window
 MAX_DODGES = 3           # burns allowed per threatening object
 LIST_RADIUS_KM = 50.0    # approaches closer than this are listed
 HIT_KM = 0.1             # closer than this (100 m) counts as a collision
@@ -221,8 +222,9 @@ class Mission:
         self.removed = set()     # NORAD IDs destroyed in a simulated collision (hidden until Live)
         self._ids = itertools.count(1)
         self._cat = {"threats": [], "version": -1, "due": 0.0, "simt": 0.0}
+        self._screen_wake = threading.Event()
         if autostart:  # tests drive _tick() and _screen_once() by hand instead
-            for target in (self._tick_loop, self._screen_loop):
+            for target in (self._tick_loop, self._fast_screen_loop, self._screen_loop):
                 threading.Thread(target=target, daemon=True).start()
 
     # ---------- small helpers ----------
@@ -323,6 +325,7 @@ class Mission:
             d = TestDebris(f"debris-{n}", f"TEST DEBRIS {n}", r + 0.05 * k, v_d, t_e)
             self.debris.append(d)
             self.version += 1
+            self._screen_wake.set()
             self.log(f"{d.name} added on a collision course: it reaches your satellite in "
                      f"{fmt_dur(t_e - now)} (simulated object).", "warn")
 
@@ -369,9 +372,17 @@ class Mission:
     # ---------- manoeuvre planning ----------
     def _plan_dodge(self, th, target_km):
         p, plan, now = self.primary, self.plan, self.clock.t
-        margin = max(2.0, 0.25 * self.clock.effective)  # sim seconds that may pass before the burn starts
-        t_b = max(now + margin, th["tca"] - DODGE_LEAD_S)
-        if th["tca"] - t_b < 5:
+        dt_to_tca = th["tca"] - now
+        if dt_to_tca < 3.0:
+            return False
+        # At high time-warp (e.g. 120x), keep burn lead margin tight (one tick ~0.05s real)
+        # or fire immediately if the approach is close so we never miss the dodge window.
+        margin = max(1.0, 0.06 * self.clock.effective)
+        if dt_to_tca <= margin + 15.0:
+            t_b = now
+        else:
+            t_b = max(now + margin, th["tca"] - DODGE_LEAD_S)
+        if th["tca"] - t_b < 2.0:
             return False
         r_old, _ = path_fn(p, plan)([th["tca"]])
         plan.burns = [b for b in plan.burns if b["executed"] or b["kind"] == "dodge"]  # re-plan the way back
@@ -384,15 +395,39 @@ class Mission:
         _, rv, _, _ = ob.cw_blocks(plan.n, th["tca"] - t_b)
         B = P @ ob.rtn_matrices(rb, vb)[0] @ rv[0]  # how a burn at t_b moves us at the approach
         m0 = P @ rel_pos
+        U_svd, _, _ = np.linalg.svd(B)
+        svd_dir = U_svd[:, 0]
         if np.linalg.norm(m0) > 0.02:
-            d = m0 / np.linalg.norm(m0)              # widen the gap on the side it already is
+            d_pref = m0 / np.linalg.norm(m0)
+            # Pick whichever dodge axis achieves the larger miss distance under the burn cap
+            candidates = [d_pref, svd_dir, -svd_dir]
         else:
-            d = np.linalg.svd(B)[0][:, 0]            # dead centre: push the cheapest way
-        dv = np.linalg.pinv(B) @ (m0 - target_km * d)
-        mag = float(np.linalg.norm(dv))
-        limited = mag > DV_MAX
-        if limited:
-            dv *= DV_MAX / mag
+            candidates = [svd_dir, -svd_dir]
+
+        best_dv, best_miss, best_limited = None, -1.0, False
+        dv_cap = DV_MAX if (th["tca"] - t_b) >= 120.0 else DV_EMERGENCY_MAX
+        for d in candidates:
+            dv_try = np.linalg.pinv(B) @ (m0 - target_km * d)
+            mag = float(np.linalg.norm(dv_try))
+            limited = mag > dv_cap
+            if limited:
+                dv_try = dv_try * (dv_cap / mag)
+            miss_est = float(np.linalg.norm(m0 - B @ dv_try))
+            if miss_est > best_miss:
+                best_dv, best_miss, best_limited = dv_try, miss_est, limited
+        # If normal DV_MAX was still not enough to clear safe_km, allow emergency thrust
+        if best_miss < self.settings["safe_km"] and dv_cap < DV_EMERGENCY_MAX:
+            for d in candidates:
+                dv_try = np.linalg.pinv(B) @ (m0 - target_km * d)
+                mag = float(np.linalg.norm(dv_try))
+                limited = mag > DV_EMERGENCY_MAX
+                if limited:
+                    dv_try = dv_try * (DV_EMERGENCY_MAX / mag)
+                miss_est = float(np.linalg.norm(m0 - B @ dv_try))
+                if miss_est > best_miss:
+                    best_dv, best_miss, best_limited = dv_try, miss_est, limited
+
+        dv, limited = best_dv, best_limited
         plan.add(t_b, dv, "dodge", th["key"])
         self._plan_return(th["tca"] + RETURN_DELAY_S)
         self.dodges[th["key"]] = self.dodges.get(th["key"], 0) + 1
@@ -498,6 +533,29 @@ class Mission:
         self.version += 1
         self.log(f"COLLISION: {th['name']} hit {p.name} ({miss * 1000:.0f} m apart). "
                  f"Both were destroyed and removed (simulation only).", "hit")
+
+    def _fast_screen_loop(self):
+        """Dedicated fast loop for simulated test debris so slow catalogue scans never delay a 120x dodge."""
+        while True:
+            self._screen_wake.wait(0.08)
+            self._screen_wake.clear()
+            try:
+                self._screen_synthetic_only()
+            except Exception:
+                log.exception("fast screening failed")
+
+    def _screen_synthetic_only(self):
+        with self.lock:
+            p = self.primary
+            if not p or p.wreck or self.clock.t < p.t_orbit or not self.debris:
+                return
+            now, version = self.clock.t, self.version
+            plan = self.plan.copy()
+            debris = [d.as_obj() for d in self.debris]
+            s = dict(self.settings)
+        fn = path_fn(p, plan)
+        found = screening.screen(fn, now, s["lookahead_min"] * 60, LIST_RADIUS_KM, synthetic=debris)
+        self._use_results(p, version, s, found, None)
 
     def _screen_loop(self):
         while True:
@@ -697,11 +755,12 @@ class Mission:
 
     # ---------- the ESP8266 board ----------
     def board_frame(self, mono):
-        """What the 4 compass LEDs (N, E, S, W) and 2 SG90 servos show right now.
+        """What the 4 compass LEDs (N, E, S, W) and 2 SG90 pitch motors show right now.
 
         LEDs (4 bits, clockwise from front): 0=N, 1=E, 2=S, 3=W.
-        Motor 1 (SG90): radial up/down dodge (90 = on normal path); during launch, rocket pitch.
-        Motor 2 (SG90): along-track forward/back dodge (90 = on normal path).
+        Motor 1 (Pitch UP SG90): continuously sweeps (25° <-> 155°) when satellite moves/pitches UP.
+        Motor 2 (Pitch DOWN SG90): continuously sweeps (25° <-> 155°) when satellite moves/pitches DOWN.
+        Only one motor sweeps at a time, giving lively continuous motion while keeping USB VU 5V current low.
         """
         cardinal_names = ("N", "E", "S", "W")
         leds = [0] * 4
@@ -709,6 +768,11 @@ class Mission:
         p, now, s = self.primary, self.clock.t, self.settings
         note = "Idle"
         heartbeat = (mono % 2.0) < 0.12
+
+        def sweep_angle(hz=0.85, amp=65):
+            # Smooth continuous back-and-forth sweep between (90 - amp) and (90 + amp)
+            return round(90 + amp * math.sin(2.0 * math.pi * hz * mono))
+
         if not p:
             leds[0] = int(heartbeat)
             note = "No satellite chosen"
@@ -722,20 +786,41 @@ class Mission:
                 leds[0] = int(heartbeat)
                 note = "Destroyed in a collision"
         elif now < p.t_orbit:
-            prog = float(np.clip((now - p.launch["t0"]) / ASCENT_S, 0, 1))
             k = int(mono * 10) % 4
             leds[k] = 1
-            ang = [round(180 - 90 * prog ** 0.7), 90]
-            note = "Launching"
+            # Climbing to orbit -> Pitch UP motor sweeps continuously
+            ang = [sweep_angle(hz=1.2, amp=65), 90]
+            note = "Launching (Pitch UP)"
         else:
-            off = self.plan.states([now])[0][0]
-            span = max(2.5 * s["safe_km"], 2.0)
-            ang[0] = round(90 + 75 * float(np.clip(off[0] / span, -1, 1)))
-            ang[1] = round(90 + 75 * float(np.clip(off[1] / span, -1, 1)))
+            rel_p, rel_v = self.plan.states([now])
+            off_r, vel_r = float(rel_p[0][0]), float(rel_v[0][0])
+            r, v, _ = p.base([now])
+            # Determine pitch direction:
+            # 1) During an active dodge/return manoeuvre, follow radial velocity (or radial offset)
+            # 2) On normal orbit, follow orbital climb/descent (northbound/radial climb = UP, descent = DOWN)
+            in_burn = mono < self.flash["burn_until"]
+            if abs(vel_r) > 1e-5:
+                pitch_dir = 1 if vel_r > 0 else -1
+                sweep_hz = 1.35 if in_burn else 1.05
+            elif abs(off_r) > 0.02:
+                pitch_dir = 1 if off_r > 0 else -1
+                sweep_hz = 1.0
+            else:
+                # Normal orbit: radial climb rate + latitude climb keeps motors actively showing pitch
+                radial_rate = float(np.dot(r[0], v[0]) / (np.linalg.norm(r[0]) + 1e-9))
+                pitch_signal = radial_rate if abs(radial_rate) > 0.002 else float(v[0][2])
+                pitch_dir = 1 if pitch_signal >= 0 else -1
+                sweep_hz = 0.75
+
+            if pitch_dir > 0:
+                ang = [sweep_angle(hz=sweep_hz, amp=65), 90]   # Moving UP -> M1 rotates continuously
+            else:
+                ang = [90, sweep_angle(hz=sweep_hz, amp=65)]   # Moving DOWN -> M2 rotates continuously
+
             top = self._top_threat(now)
-            if mono < self.flash["burn_until"]:
+            if in_burn:
                 leds = [int(int(mono * 10) % 2 == 0)] * 4
-                note = "Thrusters firing"
+                note = f"Thrusters firing ({'Pitch UP' if pitch_dir > 0 else 'Pitch DOWN'})"
             elif mono < self.flash["ok_until"]:
                 leds[int(mono * 12) % 4] = 1
                 note = "All clear"
@@ -749,8 +834,8 @@ class Mission:
                     period = 1.0 if dt > 300 else 0.5 if dt > 60 else 0.2
                     on = int((mono % period) < period * 0.5)
                     leds[c] = on
-                    note = f"{top['name']} coming from {cardinal_names[c]}"
+                    note = f"{top['name']} from {cardinal_names[c]} ({'Pitch UP' if pitch_dir > 0 else 'Pitch DOWN'})"
             else:
                 leds[0] = int(heartbeat)
-                note = "All clear"
+                note = f"All clear ({'Pitch UP' if pitch_dir > 0 else 'Pitch DOWN'})"
         return {"leds": "".join(str(x) for x in leds), "angles": [int(a) for a in ang], "note": note}

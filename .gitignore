@@ -1,0 +1,35 @@
+# Secrets & local credentials
+esp8266/space_sentinel_board/secrets.h
+.env
+.env.*
+
+# Python bytecode & caches
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+
+# Virtual environments
+.venv/
+venv/
+.build_venv/
+env/
+
+# PyInstaller build outputs
+build/
+dist/
+*.egg-info/
+
+# Local runtime / test data
+test_data/
+catalog.json
+board.json
+*.log
+*.tmp
+
+# IDE & OS files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini

@@ -1,0 +1,194 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Space Sentinel</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div id="globe" aria-label="3D globe with every tracked object. Drag to turn, scroll to zoom, click a dot to see what it is."></div>
+  <div id="labels" aria-hidden="true"></div>
+
+  <!-- Top bar: simulation clock -->
+  <header class="topbar">
+    <div class="brand">Space Sentinel</div>
+    <div class="clock">
+      <div class="clock-time" id="clock-time">--:--:--</div>
+      <div class="clock-sub" id="clock-sub">UTC</div>
+    </div>
+    <div class="speed" role="group" aria-label="Simulation speed">
+      <button id="btn-pause" class="seg" aria-pressed="false" title="Pause or resume (space bar)">Pause</button>
+      <span id="speed-buttons"></span>
+      <button id="btn-live" class="seg" title="Back to the real time; clears manoeuvres and test debris">Live</button>
+    </div>
+    <div class="chip" id="chip-cap" hidden></div>
+  </header>
+
+  <!-- Legend and filters -->
+  <section class="legend" aria-label="Objects on the globe">
+    <div class="legend-title">On the globe <span id="legend-total" class="muted"></span></div>
+    <label class="legend-row"><input type="checkbox" data-kind="payload" checked><span class="dot payload"></span>Satellites<span class="count" id="count-payload">0</span></label>
+    <label class="legend-row"><input type="checkbox" data-kind="rocket" checked><span class="dot rocket"></span>Rocket bodies<span class="count" id="count-rocket">0</span></label>
+    <label class="legend-row"><input type="checkbox" data-kind="debris" checked><span class="dot debris"></span>Debris<span class="count" id="count-debris">0</span></label>
+    <label class="legend-row"><input type="checkbox" data-kind="other" checked><span class="dot other"></span>Other / unknown<span class="count" id="count-other">0</span></label>
+    <div class="legend-row legend-key"><span class="dot mine"></span>Your satellite and its path</div>
+    <div class="legend-row legend-key"><span class="dot danger"></span>Close approach</div>
+  </section>
+
+  <!-- Close-up view of the dodge -->
+  <section class="closeup" id="closeup" hidden aria-label="Close-up of your satellite">
+    <div class="closeup-head">
+      <span class="closeup-title">Close-up</span>
+      <span class="muted" id="closeup-range"></span>
+    </div>
+    <div class="closeup-views">
+      <figure id="fig-side">
+        <canvas id="view-side" width="220" height="220"></canvas>
+        <figcaption>Side view: forward &rarr;, up &uarr;</figcaption>
+      </figure>
+      <figure id="fig-top">
+        <canvas id="view-top" width="220" height="220"></canvas>
+        <figcaption>Top view: forward &rarr;, left &uarr;</figcaption>
+      </figure>
+      <figure>
+        <canvas id="view-3d" width="220" height="220" aria-label="3D view of your satellite or rocket. Drag to turn, scroll to zoom."></canvas>
+        <figcaption id="cap-3d">3D view: drag to turn, scroll to zoom</figcaption>
+      </figure>
+    </div>
+    <div class="closeup-foot" id="closeup-foot"></div>
+  </section>
+
+  <!-- Click on a dot -->
+  <div class="pick" id="pick" hidden role="dialog" aria-label="Selected object">
+    <div class="pick-name" id="pick-name"></div>
+    <div class="pick-meta muted" id="pick-meta"></div>
+    <div class="row">
+      <button class="primary" id="pick-fly">Fly this one</button>
+      <button id="pick-close">Close</button>
+    </div>
+  </div>
+
+  <!-- Side panel -->
+  <aside class="panel" aria-label="Controls">
+
+    <section class="card" id="card-data-first" hidden>
+      <h2>Get the satellite catalogue</h2>
+      <p class="muted">Space Sentinel uses Space-Track.org (free account) for every satellite, rocket body and piece of debris.</p>
+      <div id="login-slot-first"></div>
+    </section>
+
+    <section class="card">
+      <h2>Your satellite</h2>
+      <div id="mine"></div>
+      <div id="chooser">
+        <label class="field">
+          <span>Find a satellite</span>
+          <input id="search" type="search" placeholder="Name or NORAD ID, e.g. ISS or 25544" autocomplete="off">
+        </label>
+        <div class="filters" role="group" aria-label="Search in">
+          <label><input type="checkbox" class="search-kind" value="payload" checked> Satellites</label>
+          <label><input type="checkbox" class="search-kind" value="rocket"> Rocket bodies</label>
+          <label><input type="checkbox" class="search-kind" value="debris"> Debris</label>
+        </div>
+        <ul class="results" id="results" aria-live="polite"></ul>
+
+        <details class="launch">
+          <summary>Or launch a new satellite</summary>
+          <form id="launch-form" class="form">
+            <label class="field"><span>Name</span><input name="name" maxlength="40" placeholder="NEW-SAT 1"></label>
+            <label class="field"><span>Launch site</span><select name="site" id="site"></select></label>
+            <div class="two">
+              <label class="field"><span>Altitude (km)</span><input name="alt_km" type="number" min="200" max="2000" step="10" value="550"></label>
+              <label class="field"><span>Inclination (&deg;)</span><input name="incl_deg" type="number" min="0" max="180" step="0.1" value="45"></label>
+            </div>
+            <p class="hint" id="incl-hint"></p>
+            <button class="primary" type="submit">Launch</button>
+          </form>
+        </details>
+      </div>
+    </section>
+
+    <section class="card" id="card-threats">
+      <h2>Close approaches <span class="muted small" id="threat-window"></span></h2>
+      <ul class="threats" id="threats"></ul>
+      <div class="row">
+        <button id="btn-debris" title="Adds a simulated object that will hit your satellite in 5 minutes">Send test debris</button>
+        <button id="btn-clear-debris" class="ghost">Clear test debris</button>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>Autopilot</h2>
+      <label class="switch"><input type="checkbox" id="auto-dodge" checked><span>Dodge automatically</span></label>
+      <div class="three">
+        <label class="field"><span>Safe distance</span><span class="unit"><input id="safe-km" type="number" min="0.2" max="20" step="0.1"> km</span></label>
+        <label class="field"><span>Warn within</span><span class="unit"><input id="warn-km" type="number" min="1" max="50" step="1"> km</span></label>
+        <label class="field"><span>Look ahead</span><span class="unit"><input id="look-min" type="number" min="10" max="180" step="5"> min</span></label>
+      </div>
+      <h3>What happened</h3>
+      <ol class="events" id="events" aria-live="polite"></ol>
+    </section>
+
+    <details class="card" id="card-board">
+      <summary><h2>ESP8266 board <span class="pill" id="board-pill">Off</span></h2></summary>
+      <div class="board-preview">
+        <div class="ring" id="led-ring" aria-label="The 4 compass LEDs: N, E, S, W"></div>
+        <div class="motors" id="motors"></div>
+      </div>
+      <p class="board-note" id="board-note"></p>
+      <div class="form">
+        <label class="field"><span>Connection</span>
+          <select id="board-mode">
+            <option value="off">Off (preview only)</option>
+            <option value="usb">USB cable</option>
+            <option value="wifi">Wi-Fi</option>
+          </select>
+        </label>
+        <div class="row" id="board-usb">
+          <select id="board-port" aria-label="USB port"></select>
+          <button id="board-refresh" class="ghost" title="Look for USB ports again">Refresh</button>
+        </div>
+        <label class="field" id="board-wifi" hidden><span>Board IP address</span><input id="board-host" placeholder="192.168.4.1"></label>
+        <div class="row">
+          <button class="primary" id="board-apply">Connect</button>
+          <button id="board-test">Test LEDs and motors</button>
+        </div>
+        <p class="hint" id="board-error" role="alert"></p>
+      </div>
+    </details>
+
+    <details class="card" id="card-data">
+      <summary><h2>Space-Track data <span class="pill" id="data-pill"></span></h2></summary>
+      <div id="login-slot"></div>
+    </details>
+
+    <template id="login-template">
+      <div class="login">
+        <p class="muted small" data-role="status"></p>
+        <form data-role="form" class="form">
+          <label class="field"><span>Username (e-mail)</span><input name="username" autocomplete="username" required></label>
+          <label class="field"><span>Password</span><input name="password" type="password" autocomplete="current-password" required></label>
+          <label class="check"><input type="checkbox" name="remember" checked> Remember me on this computer</label>
+          <button class="primary" type="submit">Sign in and download</button>
+          <p class="hint">No account? Register free at space-track.org. The full catalogue is downloaded at most once an hour, as Space-Track asks.</p>
+        </form>
+        <div data-role="signed-in" class="row" hidden>
+          <button data-role="refresh">Download now</button>
+          <button data-role="logout" class="ghost">Sign out</button>
+        </div>
+        <p class="hint" data-role="error" role="alert"></p>
+      </div>
+    </template>
+  </aside>
+
+  <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
+
+  <script src="vendor/three.min.js"></script>
+  <script src="vendor/OrbitControls.js"></script>
+  <script src="globe.js"></script>
+  <script src="closeup.js"></script>
+  <script src="view3d.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
