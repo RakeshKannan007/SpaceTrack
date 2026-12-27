@@ -12,7 +12,7 @@ Space Sentinel pulls the active Space-Track.org GP element-set catalogue, propag
 ![Space Sentinel automated dodge manoeuvre](docs/assets/demo-dodge.gif)
 
 ### Simulated Rocket Launch
-![Space Sentinel rocket launch from Sriharikota](docs/assets/rocket-launch.png)
+![Space Sentinel rocket launch from Sriharikota](docs/assets/demo-launch.gif)
 
 ## Features
 
@@ -59,7 +59,7 @@ space-sentinel/
 │   └── test_core.py            # Automated unittest suite
 └── docs/
     ├── Space-Sentinel-Report.pdf
-    └── assets/                 # README preview GIF and screenshot
+    └── assets/                 # README preview GIFs
 ```
 
 ## Quick Start
@@ -157,3 +157,7 @@ python -m unittest discover -s tests -v
 - Orbital data provided by [Space-Track.org](https://www.space-track.org) (requires your own free account).
 - Bundled [Three.js](https://threejs.org/) (`frontend/vendor/three.min.js` and `OrbitControls.js`) — see [`frontend/vendor/THREE_LICENSE.txt`](frontend/vendor/THREE_LICENSE.txt).
 - Earth texture (`frontend/vendor/earth-blue-marble.jpg`).
+
+---
+
+*Note: This project was developed with AI assistance.*
